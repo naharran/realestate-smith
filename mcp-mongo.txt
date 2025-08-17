@@ -1,0 +1,404 @@
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { MongoClient, ObjectId } from "mongodb";
+import { z } from "zod";
+import dotenv from "dotenv";
+
+// Load environment variables
+dotenv.config();
+
+// MongoDB connection
+const uri = process.env.MONGODB_URI || "mongodb://localhost:27017";
+const client = new MongoClient(uri);
+
+// Create an MCP server
+const server = new McpServer({
+  name: "MongoDB Explorer MCP",
+  version: "1.0.0"
+});
+
+// Connect to MongoDB
+async function connectToMongo() {
+  try {
+    await client.connect();
+    console.error("Connected to MongoDB");
+  } catch (error) {
+    console.error("MongoDB connection error:", error);
+    process.exit(1);
+  }
+}
+
+// Function to infer schema from documents
+function inferSchema(documents: any[]) {
+  const schema: Record<string, { type: string }> = {};
+  
+  documents.forEach(doc => {
+    Object.entries(doc).forEach(([key, value]) => {
+      if (!schema[key]) {
+        let type = typeof value;
+        
+        if (value instanceof Date) {
+          type = "date";
+        } else if (Array.isArray(value)) {
+          type = "array";
+        } else if (value === null) {
+          type = "null";
+        } else if (value instanceof ObjectId) {
+          type = "ObjectId";
+        }
+        
+        schema[key] = { type };
+      }
+    });
+  });
+  
+  return schema;
+}
+
+// Resource for listing databases
+server.resource(
+  "databases",
+  "mongodb://databases",
+  async (uri) => {
+    try {
+      const adminDb = client.db().admin();
+      const result = await adminDb.listDatabases();
+      const dbList = result.databases.map(db => db.name);
+      
+      return {
+        contents: [{
+          uri: uri.href,
+          text: JSON.stringify(dbList, null, 2)
+        }]
+      };
+    } catch (error) {
+      console.error("Error listing databases:", error);
+      return {
+        contents: [{
+          uri: uri.href,
+          text: "Error listing databases"
+        }],
+        isError: true
+      };
+    }
+  }
+);
+
+// Resource for listing collections in a database
+server.resource(
+  "collections",
+  new ResourceTemplate("mongodb://{dbName}/collections", { list: undefined }),
+  async (uri, { dbName }) => {
+    try {
+      const db = client.db(dbName);
+      const collections = await db.listCollections().toArray();
+      const collectionList = collections.map(collection => collection.name);
+      
+      return {
+        contents: [{
+          uri: uri.href,
+          text: JSON.stringify(collectionList, null, 2)
+        }]
+      };
+    } catch (error) {
+      console.error(`Error listing collections in ${dbName}:`, error);
+      return {
+        contents: [{
+          uri: uri.href,
+          text: `Error listing collections in ${dbName}`
+        }],
+        isError: true
+      };
+    }
+  }
+);
+
+// Resource for retrieving schema for a collection
+server.resource(
+  "schema",
+  new ResourceTemplate("mongodb://{dbName}/{collectionName}/schema", { list: undefined }),
+  async (uri, { dbName, collectionName }) => {
+    try {
+      const db = client.db(dbName);
+      const collection = db.collection(collectionName);
+      
+      // Sample documents to infer schema
+      const sampleDocs = await collection.find().limit(10).toArray();
+      
+      if (sampleDocs.length === 0) {
+        return {
+          contents: [{
+            uri: uri.href,
+            text: JSON.stringify({ message: "Collection is empty" }, null, 2)
+          }]
+        };
+      }
+      
+      // Infer schema from sample documents
+      const schema = inferSchema(sampleDocs);
+      
+      return {
+        contents: [{
+          uri: uri.href,
+          text: JSON.stringify(schema, null, 2)
+        }]
+      };
+    } catch (error) {
+      console.error(`Error getting schema for ${dbName}.${collectionName}:`, error);
+      return {
+        contents: [{
+          uri: uri.href,
+          text: `Error getting schema for ${dbName}.${collectionName}`
+        }],
+        isError: true
+      };
+    }
+  }
+);
+
+// Resource for retrieving sample data from a collection
+server.resource(
+  "sample",
+  new ResourceTemplate("mongodb://{dbName}/{collectionName}/sample?limit={limit}", { list: undefined }),
+  async (uri, { dbName, collectionName, limit = "5" }) => {
+    try {
+      const db = client.db(dbName);
+      const collection = db.collection(collectionName);
+      
+      // Get sample documents
+      const limitNum = parseInt(limit);
+      const sampleDocs = await collection.find().limit(limitNum).toArray();
+      
+      return {
+        contents: [{
+          uri: uri.href,
+          text: JSON.stringify(sampleDocs, null, 2)
+        }]
+      };
+    } catch (error) {
+      console.error(`Error getting sample data for ${dbName}.${collectionName}:`, error);
+      return {
+        contents: [{
+          uri: uri.href,
+          text: `Error getting sample data for ${dbName}.${collectionName}`
+        }],
+        isError: true
+      };
+    }
+  }
+);
+
+// Tool for executing a read-only MongoDB query
+server.tool(
+  "query",
+  {
+    database: z.string(),
+    collection: z.string(),
+    query: z.string().optional(),
+    projection: z.string().optional(),
+    limit: z.number().default(100)
+  },
+  async ({ database, collection, query, projection, limit }) => {
+    try {
+      const db = client.db(database);
+      const coll = db.collection(collection);
+      
+      // Parse query and projection if provided
+      const queryObj = query ? JSON.parse(query) : {};
+      const projectionObj = projection ? JSON.parse(projection) : {};
+      
+      // Check if query contains write operations
+      if (isWriteOperation(queryObj)) {
+        return {
+          content: [{ 
+            type: "text", 
+            text: "Error: Only read operations are allowed" 
+          }],
+          isError: true
+        };
+      }
+      
+      const results = await coll.find(queryObj, { projection: projectionObj }).limit(limit).toArray();
+      
+      return {
+        content: [{ 
+          type: "text", 
+          text: JSON.stringify(results, null, 2) 
+        }]
+      };
+    } catch (error: any) {
+      return {
+        content: [{ 
+          type: "text", 
+          text: `Error: ${error.message}` 
+        }],
+        isError: true
+      };
+    }
+  }
+);
+
+// Check if query contains write operations
+function isWriteOperation(query: any): boolean {
+  if (!query) return false;
+  
+  // Check for update/delete operations
+  const writeOps = ['$set', '$unset', '$push', '$pull', '$addToSet', 
+                    '$pop', '$rename', '$inc', '$min', '$max', 
+                    '$mul', '$currentDate', '$replaceWith'];
+  
+  return Object.keys(query).some(key => writeOps.includes(key));
+}
+
+// Tool for counting documents in a collection
+server.tool(
+  "count",
+  {
+    database: z.string(),
+    collection: z.string(),
+    query: z.string().optional()
+  },
+  async ({ database, collection, query }) => {
+    try {
+      const db = client.db(database);
+      const coll = db.collection(collection);
+      
+      // Parse query if provided
+      const queryObj = query ? JSON.parse(query) : {};
+      
+      const count = await coll.countDocuments(queryObj);
+      
+      return {
+        content: [{ 
+          type: "text", 
+          text: `Count: ${count}` 
+        }]
+      };
+    } catch (error: any) {
+      return {
+        content: [{ 
+          type: "text", 
+          text: `Error: ${error.message}` 
+        }],
+        isError: true
+      };
+    }
+  }
+);
+
+// Tool for finding distinct values in a collection
+server.tool(
+  "distinct",
+  {
+    database: z.string(),
+    collection: z.string(),
+    field: z.string(),
+    query: z.string().optional()
+  },
+  async ({ database, collection, field, query }) => {
+    try {
+      const db = client.db(database);
+      const coll = db.collection(collection);
+      
+      // Parse query if provided
+      const queryObj = query ? JSON.parse(query) : {};
+      
+      const values = await coll.distinct(field, queryObj);
+      
+      return {
+        content: [{ 
+          type: "text", 
+          text: JSON.stringify(values, null, 2) 
+        }]
+      };
+    } catch (error: any) {
+      return {
+        content: [{ 
+          type: "text", 
+          text: `Error: ${error.message}` 
+        }],
+        isError: true
+      };
+    }
+  }
+);
+
+// Prompt for exploring a database
+server.prompt(
+  "explore-database",
+  { 
+    database: z.string()
+  },
+  ({ database }) => ({
+    messages: [{
+      role: "user",
+      content: {
+        type: "text",
+        text: `I want to explore the MongoDB database "${database}". First, list all collections in this database. Then, describe the schema of each collection. Finally, provide sample data from each collection.`
+      }
+    }]
+  })
+);
+
+// Prompt for querying a collection
+server.prompt(
+  "query-collection",
+  {
+    database: z.string(),
+    collection: z.string(),
+    description: z.string()
+  },
+  ({ database, collection, description }) => ({
+    messages: [{
+      role: "user",
+      content: {
+        type: "text",
+        text: `I need to query the collection "${collection}" in the database "${database}". ${description}. Please write an appropriate MongoDB query, execute it, and explain the results.`
+      }
+    }]
+  })
+);
+
+// Prompt for analyzing data patterns
+server.prompt(
+  "analyze-data",
+  {
+    database: z.string(),
+    collection: z.string()
+  },
+  ({ database, collection }) => ({
+    messages: [{
+      role: "user",
+      content: {
+        type: "text",
+        text: `Please analyze the data in the "${collection}" collection of the "${database}" database. Retrieve a sample of the data and look for patterns, relationships, and notable statistics. Summarize your findings and suggest potential insights.`
+      }
+    }]
+  })
+);
+
+// Start the server
+async function startServer() {
+  await connectToMongo();
+  
+  // Start receiving messages on stdin and sending messages on stdout
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+// Handle shutdown properly
+process.on('SIGINT', async () => {
+  await client.close();
+  process.exit(0);
+});
+
+process.on('SIGTERM', async () => {
+  await client.close();
+  process.exit(0);
+});
+
+// Start the server
+startServer().catch(error => {
+  console.error("Failed to start server:", error);
+  process.exit(1);
+});

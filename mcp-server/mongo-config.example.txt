@@ -1,0 +1,14 @@
+# MongoDB Configuration Example
+# Copy this file to .env and update with your actual MongoDB URI
+
+MONGODB_URI=mongodb://localhost:27017
+
+# Alternative MongoDB URI formats:
+# Local MongoDB: mongodb://localhost:27017
+# MongoDB with authentication: mongodb://username:password@localhost:27017
+# MongoDB Atlas: mongodb+srv://username:password@cluster.mongodb.net/database
+# MongoDB with options: mongodb://localhost:27017/?retryWrites=true&w=majority
+
+# Server Configuration
+PORT=3000
+NODE_ENV=development 
